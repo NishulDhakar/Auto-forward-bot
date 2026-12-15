@@ -152,7 +152,7 @@ async def howtopro_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         f"<b>How to Get Premium</b>\n\n"
         f"{DIAMOND} Send /pro at any time to view the plans.\n"
         f"{BULLET} Select your preferred plan (1 Month, 3 Months, or 6 Months).\n"
-        f"{BULLET} Choose your payment method (INR via UPI/Razorpay or USDT Crypto).\n"
+        f"{BULLET} Choose your payment method (INR via UPI/Card or USDT Crypto).\n"
         f"{BULLET} Complete the payment using the provided links or addresses.\n"
         f"{CHECK} Click \"I've Paid\" and contact support with your screenshot if required.\n\n"
         f"{HSHAKE} Premium unlocks all advanced features {HEART}"

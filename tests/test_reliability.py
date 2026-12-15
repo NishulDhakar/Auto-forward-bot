@@ -23,7 +23,8 @@ from telegram.error import RetryAfter
 from bot.utils.delivery import OrderedDispatcher, send_with_retry
 from bot.utils import userbot_manager as manager
 from bot.handlers import forwarding, payment
-from bot.webhook import razorpay_webhook as webhook
+from bot.webhook import dodo_webhook as webhook
+from bot.utils import dodo
 from bot.utils import scheduler
 from bot.db import filters as filters_db, schedules as schedules_db
 
@@ -239,76 +240,120 @@ class OwnershipTests(unittest.TestCase):
 
 
 class WebhookTests(unittest.IsolatedAsyncioTestCase):
-    def request(self, payload):
+    def request(self, payload, signed=True):
         raw = json.dumps(payload).encode()
-        signature = hmac.new(b'test-secret', raw, hashlib.sha256).hexdigest()
-        return NS(read=AsyncMock(return_value=raw), headers={'X-Razorpay-Signature':signature}, remote='test')
+        return NS(read=AsyncMock(return_value=raw), remote='test',
+                  headers={'webhook-id':'msg_1', 'webhook-timestamp':str(int(time.time())),
+                           'webhook-signature':'v1,good' if signed else 'v1,bad'})
 
-    def payload(self, amount=8800):
-        return {'event':'payment.captured', 'payload':{'payment':{'entity':{
-            'id':'pay_test', 'order_id':'order_test', 'amount':amount, 'currency':'INR', 'status':'captured',
-            'notes':{'telegram_id':'22', 'plan':'1_month'}}}}}
+    def event(self, kind='payment.succeeded'):
+        return {'type':kind, 'data':{'payment_id':'pay_test'}}
 
-    async def test_missing_secret_fails_closed(self):
-        with patch.object(webhook, 'RAZORPAY_WEBHOOK_SECRET', ''):
-            self.assertFalse(webhook._verify_signature(b'anything', ''))
+    def patches(self, verify=None, **kw):
+        return (patch.object(webhook, 'DODO_PAYMENTS_WEBHOOK_KEY', 'whsec_test'),
+                patch.object(webhook, '_verify_and_parse', **({'side_effect':verify} if verify else {'return_value':self.event()})))
 
-    async def test_valid_and_invalid_signature(self):
-        with patch.object(webhook, 'RAZORPAY_WEBHOOK_SECRET', 'test-secret'):
-            request = self.request({})
-            self.assertTrue(webhook._verify_signature(b'{}', request.headers['X-Razorpay-Signature']))
-            self.assertFalse(webhook._verify_signature(b'{}', 'incorrect'))
+    async def test_missing_key_fails_closed(self):
+        with patch.object(webhook, 'DODO_PAYMENTS_WEBHOOK_KEY', ''):
+            response = await webhook.handle_dodo_webhook(self.request({}))
+        self.assertEqual(response.status, 400)
 
-    async def test_non_object_json_rejected(self):
-        with patch.object(webhook, 'RAZORPAY_WEBHOOK_SECRET', 'test-secret'):
-            response = await webhook.handle_razorpay_webhook(self.request([]))
-            self.assertEqual(response.status, 400)
+    async def test_bad_signature_rejected(self):
+        k, v = self.patches(verify=Exception('bad sig'))
+        with k, v, patch.object(dodo, 'process_payment', new_callable=AsyncMock) as process:
+            response = await webhook.handle_dodo_webhook(self.request({}, signed=False))
+        self.assertEqual(response.status, 401)
+        process.assert_not_awaited()
 
-    async def test_underpayment_rejected(self):
-        with patch.object(webhook, 'RAZORPAY_WEBHOOK_SECRET', 'test-secret'), \
-             patch.object(webhook.subs_db, 'activate_razorpay_payment') as activate:
-            response = await webhook.handle_razorpay_webhook(self.request(self.payload(1)))
-            self.assertEqual(response.status, 400)
-            activate.assert_not_called()
+    async def test_other_events_ignored(self):
+        with patch.object(webhook, 'DODO_PAYMENTS_WEBHOOK_KEY', 'whsec_test'), \
+             patch.object(webhook, '_verify_and_parse', return_value=self.event('payment.failed')), \
+             patch.object(dodo, 'process_payment', new_callable=AsyncMock) as process:
+            response = await webhook.handle_dodo_webhook(self.request({}))
+        self.assertEqual(response.status, 200)
+        process.assert_not_awaited()
 
-    async def test_duplicate_payment_does_not_notify_again(self):
+    async def test_success_activates(self):
+        outcome = {'activated':True}
+        k, v = self.patches()
+        with k, v, patch.object(dodo, 'process_payment', new_callable=AsyncMock, return_value=outcome) as process:
+            response = await webhook.handle_dodo_webhook(self.request({}))
+        self.assertEqual(response.status, 200)
+        process.assert_awaited_once()
+        self.assertEqual(process.await_args.args[1], 'pay_test')
+
+    async def test_activation_failure_returns_500_so_dodo_retries(self):
+        k, v = self.patches()
+        with k, v, patch.object(dodo, 'process_payment', new_callable=AsyncMock, side_effect=RuntimeError('DB down')):
+            with self.assertLogs('bot.webhook.dodo_webhook', level='ERROR'):
+                response = await webhook.handle_dodo_webhook(self.request({}))
+        self.assertEqual(response.status, 500)
+
+
+def dodo_payment(**kw):
+    base = dict(status='succeeded', currency='INR', total_amount=8800, checkout_session_id='cks_1',
+                metadata={}, product_cart=[NS(product_id='pdt_1m')])
+    base.update(kw)
+    return NS(**base)
+
+
+PRODUCTS = {'1_month':'pdt_1m', '3_months':'pdt_3m', '6_months':'pdt_6m'}
+
+
+class DodoPaymentTests(unittest.TestCase):
+    def verify(self, payment, row=None):
+        client = MagicMock()
+        client.payments.retrieve.return_value = payment
+        with patch.object(dodo, 'get_client', return_value=client), \
+             patch.object(dodo, 'DODO_PRODUCT_IDS', PRODUCTS), \
+             patch.object(dodo.subs_db, 'find_dodo_checkout', return_value=row):
+            return dodo._verify_payment('pay_1')
+
+    def test_paid_plan_matched_through_our_checkout_row(self):
+        info = self.verify(dodo_payment(), row={'telegram_id':22, 'plan_name':'1_month'})
+        self.assertEqual((info['telegram_id'], info['plan_key'], info['amount_minor']), (22, '1_month', 8800))
+
+    def test_falls_back_to_metadata(self):
+        info = self.verify(dodo_payment(metadata={'telegram_id':'22', 'plan':'1_month'}))
+        self.assertEqual(info['telegram_id'], 22)
+
+    def test_unpaid_payment_ignored(self):
+        self.assertIsNone(self.verify(dodo_payment(status='processing'), row={'telegram_id':22, 'plan_name':'1_month'}))
+
+    def test_unknown_product_ignored(self):
+        payment = dodo_payment(product_cart=[NS(product_id='pdt_other')])
+        self.assertIsNone(self.verify(payment, row={'telegram_id':22, 'plan_name':'1_month'}))
+
+    def test_underpayment_and_wrong_currency_rejected(self):
+        row = {'telegram_id':22, 'plan_name':'1_month'}
+        self.assertIsNone(self.verify(dodo_payment(total_amount=100), row=row))
+        self.assertIsNone(self.verify(dodo_payment(currency='USD'), row=row))
+
+    def test_unmatched_buyer_ignored(self):
+        self.assertIsNone(self.verify(dodo_payment(), row=None))
+
+    def test_duplicate_payment_reports_not_activated(self):
+        info = {'payment_id':'pay_1', 'telegram_id':22, 'plan_key':'1_month', 'amount_minor':8800,
+                'currency':'INR', 'checkout_id':'cks_1'}
         result = {'activated':False, 'expires_at':datetime.now(timezone.utc).isoformat()}
-        with patch.object(webhook, 'RAZORPAY_WEBHOOK_SECRET', 'test-secret'), \
-             patch.object(webhook.subs_db, 'activate_razorpay_payment', return_value=result), \
-             patch.object(webhook, '_notify_user', new_callable=AsyncMock) as notify:
-            response = await webhook.handle_razorpay_webhook(self.request(self.payload()))
-            self.assertEqual(response.status, 200)
-            notify.assert_not_awaited()
-
-    async def test_database_failure_can_recover_on_next_webhook(self):
-        result = {'activated':True, 'expires_at':datetime.now(timezone.utc).isoformat()}
-        with patch.object(webhook, 'RAZORPAY_WEBHOOK_SECRET', 'test-secret'), \
-             patch.object(webhook.subs_db, 'activate_razorpay_payment', side_effect=[RuntimeError('DB down'), result]) as activate, \
-             patch.object(webhook, '_notify_user', new_callable=AsyncMock) as notify:
-            with self.assertLogs('bot.webhook.razorpay_webhook', level='ERROR'):
-                first = await webhook.handle_razorpay_webhook(self.request(self.payload()))
-            second = await webhook.handle_razorpay_webhook(self.request(self.payload()))
-            self.assertEqual((first.status, second.status), (500, 200))
-            self.assertEqual(activate.call_count, 2)
-            notify.assert_awaited_once()
+        with patch.object(dodo, '_verify_payment', return_value=info), \
+             patch.object(dodo.subs_db, 'activate_dodo_payment', return_value=result):
+            outcome = dodo.process_payment_sync('pay_1')
+        self.assertFalse(outcome['activated'])
 
 
-class PaymentTests(unittest.TestCase):
-    def test_paid_link_from_another_user_is_rejected(self):
-        client = MagicMock()
-        client.payment_link.fetch.return_value = {'status':'paid', 'currency':'INR', 'amount':8800,
-                                                  'notes':{'telegram_id':'99', 'plan':'1_month'}}
-        with patch.object(payment, '_get_razorpay_client', return_value=client):
-            self.assertIsNone(payment._check_razorpay_payment('link', 22, '1_month'))
-        client.payment.fetch.assert_not_called()
-
-    def test_captured_payment_verified_with_provider(self):
-        client = MagicMock()
-        client.payment_link.fetch.return_value = {'status':'paid', 'currency':'INR', 'amount':8800,
-            'notes':{'telegram_id':'22', 'plan':'1_month'}, 'payments':[{'payment_id':'pay_test'}]}
-        client.payment.fetch.return_value = {'id':'pay_test', 'status':'captured', 'currency':'INR', 'amount':8800}
-        with patch.object(payment, '_get_razorpay_client', return_value=client):
-            self.assertEqual(payment._check_razorpay_payment('link', 22, '1_month')['id'], 'pay_test')
+class DodoReconcilerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_paid_checkout_is_activated_and_unpaid_skipped(self):
+        pending = [{'provider_checkout_id':'cks_paid'}, {'provider_checkout_id':'cks_open'}]
+        paid = {'cks_paid':'pay_1', 'cks_open':None}
+        outcome = {'activated':True, 'telegram_id':22}
+        with patch.object(dodo, 'DODO_PAYMENTS_API_KEY', 'key'), \
+             patch.object(dodo.subs_db, 'get_pending_dodo_checkouts', return_value=pending), \
+             patch.object(dodo, '_find_paid_payment_id', side_effect=lambda c: paid[c]), \
+             patch.object(dodo, 'process_payment', new_callable=AsyncMock, return_value=outcome) as process:
+            count = await dodo.reconcile_pending(MagicMock())
+        self.assertEqual(count, 1)
+        process.assert_awaited_once()
 
 
 class SchedulerTests(unittest.IsolatedAsyncioTestCase):

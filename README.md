@@ -11,7 +11,7 @@ A Telegram bot that acts as your personal automated forwarding assistant. Built 
 | 🔁 **Real-time Forwarding** | Forward all message types instantly. Supports both **Public** and **Private** source channels using an integrated Userbot system! |
 | 🔍 **Dynamic Text Filters** | Automatically replace *any* link or *any* username in a message with your own, or define specific find/replace text rules and blocked words. |
 | ⏰ **Scheduling** | Schedule messages to be sent one-time or daily. Supports IST (Indian Standard Time) and UTC formats natively. |
-| 💳 **Integrated Payments** | Automated Razorpay integration and Crypto (USDT) support. Users can upgrade to Premium seamlessly inside the bot via `/pro`. |
+| 💳 **Integrated Payments** | Automated Dodo Payments checkout (UPI / card, INR) and Crypto (USDT) support. Users can upgrade to Premium seamlessly inside the bot via `/pro`. |
 | 👥 **Role & Trial System** | Trial users are prompted to upgrade. Admins gain access to forwarding capabilities. Super Admin can manage all users. |
 | ⚡ **Auto-Demotion** | The bot checks for expired subscriptions continuously and demotes admins automatically. |
 
@@ -46,7 +46,7 @@ To forward messages from private channels, the bot securely links to your Telegr
 ### 5. Upgrade to Premium (`/howtopro`)
 ![Premium](images/pro.png)
 - Run `/pro` to view subscription plans.
-- Pay via INR (UPI/Razorpay) or Crypto (USDT) and confirm payment directly inside the bot.
+- Pay via INR (UPI/Card via Dodo Payments) or Crypto (USDT) and confirm payment directly inside the bot.
 
 ### Conversational support agent
 Add `GROQ_API_KEY` to `.env` to enable Groq replies. Users can send `/ask` or `/agent`, or simply describe
@@ -87,8 +87,13 @@ TELEGRAM_API_HASH=your_api_hash       # From my.telegram.org
 SUPABASE_URL=https://xxx.supabase.co  # Your Supabase project URL
 SUPABASE_KEY=your_supabase_key_here   # Server-side service_role key (keep private)
 SUPER_ADMIN_ID=123456789              # Your Telegram user ID
-RAZORPAY_KEY_ID=optional_key          # For automated INR payments
-RAZORPAY_KEY_SECRET=optional_secret
+DODO_PAYMENTS_API_KEY=your_dodo_key   # Dodo dashboard > Developer > API Keys
+DODO_PAYMENTS_WEBHOOK_KEY=whsec_...   # Dodo dashboard > Developer > Webhooks
+DODO_PAYMENTS_ENVIRONMENT=test_mode   # live_mode for real money
+DODO_PRODUCT_1_MONTH=pdt_...          # create all 3 with: python scripts/setup_dodo.py
+DODO_PRODUCT_3_MONTHS=pdt_...
+DODO_PRODUCT_6_MONTHS=pdt_...
+DODO_RETURN_URL=https://t.me/YourBotUsername
 GROQ_API_KEY=your_groq_api_key_here  # Optional; enables conversational support
 GROQ_MODEL=llama-3.3-70b-versatile   # Optional model override
 ```
@@ -101,8 +106,9 @@ GROQ_MODEL=llama-3.3-70b-versatile   # Optional model override
    - `migration_webhook_support.sql`
    - `migration_work_stop.sql`
    - `migration_reliability.sql`
+   - `migration_dodo_payments.sql`
 3. Configure a server-side **service_role** key. The reliability migration restricts public database access and installs the atomic payment activation function. An anon key will no longer work.
-4. For an existing installation, apply only missing migrations. Reconcile old payment markers against Razorpay before enabling automated billing. See [the deployment notes](docs/AUDIT_AND_ROADMAP.md).
+4. For an existing installation, apply only missing migrations. Old Razorpay payment markers stay in `processed_webhooks` and are not touched. See [the deployment notes](docs/AUDIT_AND_ROADMAP.md).
 
 ### 4. Run the Bot
 ```bash
@@ -167,3 +173,10 @@ Run the offline checks without contacting Telegram or Supabase:
 ```
 
 The forwarding queue and poll cursor are currently in memory. A process crash or outage can still lose pending userbot deliveries; persistent delivery tracking is the next priority. End-to-end delivery and the database migration require validation in a staging environment before deployment.
+
+
+### Dodo Payments webhook
+In the Dodo dashboard add a webhook pointing to `https://<your-public-domain>/webhooks/dodo`
+(the bot listens on `WEBHOOK_PORT`, default 8080) and subscribe to **payment.succeeded**.
+Even if the webhook is misconfigured, a background job re-checks pending checkouts every 2 minutes,
+so paid users are still activated automatically.

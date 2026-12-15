@@ -31,7 +31,7 @@ from bot.utils.scheduler import (
     start_expiry_checker,
     start_scheduler,
 )
-from bot.webhook.razorpay_webhook import start_webhook_server, stop_webhook_server
+from bot.webhook.dodo_webhook import start_webhook_server, stop_webhook_server
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Logging
@@ -102,8 +102,12 @@ async def post_init(application: Application) -> None:
     # Start all active background Telethon sessions
     await userbot_manager.start_all_userbots(bot)
 
-    # Start Razorpay webhook HTTP server (same event loop as the bot)
+    # Start Dodo Payments webhook HTTP server (same event loop as the bot)
     await start_webhook_server(bot)
+
+    # Re-check pending checkouts every 2 minutes so no paid user is left waiting
+    from bot.utils.dodo import start_reconciler
+    start_reconciler(bot)
 
     # Log bot info
     me = await bot.get_me()
