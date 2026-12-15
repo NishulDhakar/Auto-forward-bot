@@ -1,4 +1,6 @@
-"""Shared subscription pricing; keep migration_reliability.sql validation in sync."""
+"""Shared subscription pricing; keep migration_dodo_payments.sql in sync."""
+BRAND_NAME = "AUTOFORWARDBOT"
+
 PLANS = {
     "1_month": {
         "label": "1 Month",
@@ -6,6 +8,7 @@ PLANS = {
         "usdt": 2,
         "days": 30,
         "per_day_inr": "₹2.9/day",
+        "dodo_product_env": "DODO_PRODUCT_1_MONTH",
     },
     "3_months": {
         "label": "3 Months",
@@ -13,6 +16,7 @@ PLANS = {
         "usdt": 5,
         "days": 90,
         "per_day_inr": "₹2.7/day",
+        "dodo_product_env": "DODO_PRODUCT_3_MONTHS",
     },
     "6_months": {
         "label": "6 Months",
@@ -20,5 +24,6 @@ PLANS = {
         "usdt": 10,
         "days": 180,
         "per_day_inr": "₹2.7/day",
+        "dodo_product_env": "DODO_PRODUCT_6_MONTHS",
     },
 }

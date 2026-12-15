@@ -1,11 +1,13 @@
 """
 bot/handlers/payment.py
-Handles the full /pro premium subscription flow:
+Handles the full /pro premium subscription flow for AUTOFORWARDBOT:
   - Plan selection (1 Month, 3 Months, 6 Months)
-  - Payment method selection (INR via Razorpay / USDT crypto)
-  - Razorpay payment link generation + payment link ID stored in DB
-  - "I've Paid" → auto-checks Razorpay API → if confirmed, activates subscription instantly
-  - USDT → mandatory manual review by super admin
+  - Payment method selection (INR via Dodo Payments / USDT crypto)
+  - Dodo hosted checkout (card / UPI); the checkout session ID is stored in the DB
+  - "I've Paid" -> re-checks Dodo right away and activates the plan instantly
+  - USDT -> manual review by super admin
+A webhook and a 2-minute background reconciler (bot/utils/dodo.py) activate the plan
+even if the user never taps "I've Paid".
 """
 
 from __future__ import annotations
@@ -18,7 +20,8 @@ from typing import Optional
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
-from bot.config import RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, SUPER_ADMIN_ID
+from bot.config import SUPER_ADMIN_ID
+from bot.utils import dodo
 from bot.db import subscriptions as subs_db
 from bot.db import users as users_db
 
@@ -62,70 +65,6 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _razorpay_available() -> bool:
-    return bool(RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET)
-
-
-def _get_razorpay_client():
-    """Return a configured Razorpay client or None."""
-    if not _razorpay_available():
-        return None
-    try:
-        import razorpay  # type: ignore
-        return razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
-    except Exception as exc:
-        logger.error("Could not create Razorpay client: %s", exc)
-        return None
-
-
-def _create_razorpay_link(plan_key: str, user_id: int) -> tuple[Optional[str], Optional[str]]:
-    """
-    Create a Razorpay Payment Link.
-    Returns (short_url, payment_link_id) or (None, None) on failure.
-    """
-    client = _get_razorpay_client()
-    if not client:
-        return None, None
-    try:
-        plan = PLANS[plan_key]
-        data = {
-            "amount": plan["inr"] * 100,  # paise
-            "currency": "INR",
-            "description": f"Premium Membership – {plan['label']}",
-            "notes": {
-                "telegram_id": str(user_id),
-                "plan": plan_key,
-            },
-        }
-        resp = client.payment_link.create(data)
-        return resp.get("short_url"), resp.get("id")
-    except Exception as exc:
-        logger.error("Razorpay link creation failed: %s", exc)
-        return None, None
-
-
-def _check_razorpay_payment(payment_link_id: str, user_id: int, plan_key: str) -> dict | None:
-    """Verify ownership, pricing and captured payment directly with Razorpay."""
-    client = _get_razorpay_client()
-    if not client:
-        return None
-    link = client.payment_link.fetch(payment_link_id)
-    notes = link.get("notes") or {}
-    if (link.get("status") != "paid" or link.get("currency") != "INR"
-        or link.get("amount") != PLANS[plan_key]["inr"] * 100
-        or str(notes.get("telegram_id")) != str(user_id) or notes.get("plan") != plan_key):
-        return None
-    for item in link.get("payments", []):
-        payment_id = item.get("payment_id")
-        if not payment_id:
-            continue
-        payment = client.payment.fetch(payment_id)
-        if (payment.get("status") == "captured" and payment.get("currency") == "INR"
-            and payment.get("amount") == PLANS[plan_key]["inr"] * 100):
-            return payment
-    return None
-
-
 def _build_plans_keyboard() -> InlineKeyboardMarkup:
     rows = []
     for key, plan in PLANS.items():
@@ -142,7 +81,7 @@ def _build_plans_keyboard() -> InlineKeyboardMarkup:
 
 def _build_payment_method_keyboard(plan_key: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("💳 INR Payment (UPI / Razorpay)", callback_data=f"pay_inr:{plan_key}")],
+        [InlineKeyboardButton("💳 INR Payment (UPI / Card)", callback_data=f"pay_inr:{plan_key}")],
         [InlineKeyboardButton("₮ USDT Payment (Crypto)", callback_data=f"pay_usdt:{plan_key}")],
         [InlineKeyboardButton("⬅️ Back to Plans", callback_data="plan_back")],
     ])
@@ -246,7 +185,7 @@ async def plan_cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Callback: INR payment — generate Razorpay link, store link ID in DB
+# Callback: INR payment — create Dodo checkout, store session ID in DB
 # ─────────────────────────────────────────────────────────────────────────────
 
 async def pay_inr_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -261,40 +200,41 @@ async def pay_inr_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     plan = PLANS[plan_key]
     user_id = query.from_user.id
 
-    payment_url, payment_link_id = (await asyncio.to_thread(_create_razorpay_link, plan_key, user_id))
+    payment_url, checkout_id = await asyncio.to_thread(dodo.create_checkout, plan_key, user_id)
 
-    # Store pending record — with razorpay link ID if available
-    (await asyncio.to_thread(subs_db.create_subscription_record,
+    # Store pending record with the checkout session ID so the reconciler can find it
+    await asyncio.to_thread(
+        subs_db.create_subscription_record,
         telegram_id=user_id,
         plan_name=plan_key,
         amount=plan["inr"],
         payment_method="inr",
-        razorpay_order_id=payment_link_id,  # None if no Razorpay keys
-    ))
+        checkout_id=checkout_id,
+        provider="dodo" if checkout_id else None,
+    )
 
-    if payment_url and payment_link_id:
-        # Razorpay available — show payment link + auto-verify button
+    if payment_url and checkout_id:
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton(f"💳 Pay Now — ₹{plan['inr']}", url=payment_url)],
-            [InlineKeyboardButton("✅ I've Paid", callback_data=f"paid_check:{plan_key}:{payment_link_id}")],
+            [InlineKeyboardButton("✅ I've Paid", callback_data=f"paid_check:{plan_key}")],
             [InlineKeyboardButton("⬅️ Back", callback_data=f"plan_select:{plan_key}")],
         ])
         await query.edit_message_text(
             f"{money_emoji} <b>INR Payment — {plan['label']}</b>\n\n"
             f"Amount: <b>₹{plan['inr']}</b>\n\n"
-            f"{dash_emoji} Tap <b>Pay Now</b> to complete your payment securely via Razorpay\n"
-            f"{dash_emoji} Come back here and tap <b>I've Paid</b>\n\n"
-            f"{check_emoji} Your subscription will be activated <b>automatically</b> once payment is confirmed.\n\n"
+            f"{dash_emoji} Tap <b>Pay Now</b> to pay securely by UPI or card\n"
+            f"{dash_emoji} Your plan activates <b>automatically</b> within about 2 minutes of paying\n"
+            f"{dash_emoji} In a hurry? Tap <b>I've Paid</b> to check instantly\n\n"
             f"━━━━━━━━━━━━━━━━━━━━━\n"
             f"💬 Having trouble? Contact {SUPPORT_USERNAME}",
             parse_mode="HTML",
             reply_markup=keyboard,
         )
     else:
-        # No Razorpay keys — fallback to manual UPI contact flow
+        # Dodo not configured / unreachable — fall back to manual UPI contact flow
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton(f"💬 Contact {SUPPORT_USERNAME} for UPI", url="https://t.me/savvyop")],
-            [InlineKeyboardButton("✅ I've Paid", callback_data=f"paid_check:{plan_key}:none")],
+            [InlineKeyboardButton("✅ I've Paid", callback_data=f"paid_check:{plan_key}")],
             [InlineKeyboardButton("⬅️ Back", callback_data=f"plan_select:{plan_key}")],
         ])
         await query.edit_message_text(
@@ -364,23 +304,21 @@ async def pay_usdt_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Callback: "I've Paid" — auto-verify via Razorpay API, then activate
+# Callback: "I've Paid" — re-check Dodo, then activate
 # ─────────────────────────────────────────────────────────────────────────────
 
 async def paid_check_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
-    Smart payment verification:
-    - If Razorpay link ID present → check Razorpay API directly
-    - If confirmed paid → activate user immediately (no admin needed)
-    - If not paid → prompt to pay / contact support
-    - If no Razorpay keys (UPI fallback) → store pending, notify admin
+    "I've Paid" button:
+    - Re-checks this user's pending Dodo checkouts right now and activates if paid
+    - If nothing is paid yet, tells the user to wait (the reconciler keeps checking)
+    - Without Dodo (manual UPI fallback) -> notify the super admin
     """
     query = update.callback_query
     await query.answer("🔍 Checking your payment...")
 
-    parts = query.data.split(":", 2)
-    plan_key = parts[1]
-    payment_link_id = parts[2] if len(parts) > 2 else "none"
+    parts = query.data.split(":")
+    plan_key = parts[1] if len(parts) > 1 else ""
 
     if plan_key not in PLANS:
         await query.answer("❌ Invalid plan.", show_alert=True)
@@ -390,55 +328,43 @@ async def paid_check_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     user_id = query.from_user.id
     username = query.from_user.username or str(user_id)
 
-    # ── Case 1: Razorpay available with a real link ID ─────────────────────
-    if payment_link_id and payment_link_id != "none" and _razorpay_available():
-        payment = await asyncio.to_thread(_check_razorpay_payment, payment_link_id, user_id, plan_key)
-
-        if payment:
-            # The button and webhook share the same payment-ID transaction.
-            result = await asyncio.to_thread(subs_db.activate_razorpay_payment,
-                payment["id"], user_id, plan_key, payment["amount"], payment_link_id)
-            expires_at = datetime.fromisoformat(result["expires_at"])
-            from bot.utils.userbot_manager import invalidate_cache
-            invalidate_cache(user_id)
-
+    # ── Case 1: Dodo is configured — check with Dodo ───────────────────────
+    if dodo.is_configured():
+        await dodo.reconcile_pending(context.bot, telegram_id=user_id)
+        user = await asyncio.to_thread(users_db.get_user, user_id)
+        sub_end_str = user.get("subscription_end") if user else None
+        sub_end = datetime.fromisoformat(sub_end_str) if sub_end_str else None
+        if sub_end and sub_end.tzinfo is None:
+            sub_end = sub_end.replace(tzinfo=timezone.utc)
+        if user and user.get("role") in ("admin", "superadmin") and sub_end and sub_end > _now():
+            # Either just activated (the activation DM was sent) or already active.
             await query.edit_message_text(
-                f"🎉 <b>Payment Successful!</b>\n\n"
-                f"Your premium membership has been activated.\n\n"
-                f"━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📦 Plan: <b>{plan['label']}</b>\n"
-                f"📅 Expires: <code>{expires_at.strftime('%d/%m/%Y')}</code>\n"
-                f"━━━━━━━━━━━━━━━━━━━━━\n\n"
-                f"{check_emoji} Use /start to see all your admin commands.\n\n"
-                f"Thank you for your support {telegram_emoji}",
+                f"{check_emoji} <b>Your premium membership is active!</b>\n\n"
+                f"📅 Expires: <code>{sub_end.strftime('%d/%m/%Y')}</code>\n\n"
+                f"Use /start to see all your admin commands.",
                 parse_mode="HTML",
-            )
-            logger.info("Auto-activated user %s on plan %s via Razorpay.", user_id, plan_key)
-            return
-
-        else:
-            # ❌ Not paid yet
-            keyboard = InlineKeyboardMarkup([
-                [InlineKeyboardButton(f"💳 Pay Now — ₹{plan['inr']}", callback_data=f"pay_inr:{plan_key}")],
-                [InlineKeyboardButton(f"💬 Help — Contact {SUPPORT_USERNAME}", url="https://t.me/savvyop")],
-            ])
-            await query.edit_message_text(
-                f"❌ <b>Payment Not Confirmed</b>\n\n"
-                f"We could not find a completed payment for your account.\n\n"
-                f"<b>Possible reasons:</b>\n"
-                f"{dash_emoji} Payment is still processing (wait 1–2 min and try again)\n"
-                f"{dash_emoji} Payment was not completed\n"
-                f"{dash_emoji} You paid from a different session\n\n"
-                f"━━━━━━━━━━━━━━━━━━━━━\n"
-                f"If you've already paid and still see this message,\n"
-                f"please contact {SUPPORT_USERNAME} with your payment screenshot.\n"
-                f"We'll activate your account manually. 🙏",
-                parse_mode="HTML",
-                reply_markup=keyboard,
             )
             return
 
-    # ── Case 2: No Razorpay / UPI manual flow ──────────────────────────────
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Check Again", callback_data=f"paid_check:{plan_key}")],
+            [InlineKeyboardButton(f"💬 Help — Contact {SUPPORT_USERNAME}", url="https://t.me/savvyop")],
+        ])
+        await query.edit_message_text(
+            f"⏳ <b>Payment Not Confirmed Yet</b>\n\n"
+            f"We could not find a completed payment for your account yet.\n\n"
+            f"<b>Possible reasons:</b>\n"
+            f"{dash_emoji} Payment is still processing (wait 1–2 min and tap Check Again)\n"
+            f"{dash_emoji} Payment was not completed\n\n"
+            f"If you paid, your plan activates <b>automatically</b> as soon as it is confirmed.\n\n"
+            f"━━━━━━━━━━━━━━━━━━━━━\n"
+            f"Still stuck? Contact {SUPPORT_USERNAME} with your payment screenshot. 🙏",
+            parse_mode="HTML",
+            reply_markup=keyboard,
+        )
+        return
+
+    # ── Case 2: Dodo not configured / UPI manual flow ──────────────────────
     # Check DB for an existing paid subscription record
     pending = (await asyncio.to_thread(subs_db.get_pending_subscription_by_user, user_id))
 

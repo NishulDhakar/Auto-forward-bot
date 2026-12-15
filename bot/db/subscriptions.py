@@ -24,10 +24,13 @@ def create_subscription_record(
     plan_name: str,
     amount: float,
     payment_method: str,
-    razorpay_order_id: Optional[str] = None,
+    checkout_id: Optional[str] = None,
+    provider: Optional[str] = None,
 ) -> dict:
     """
     Insert a new subscription record with status='pending'.
+    `checkout_id` is the Dodo checkout session ID the buyer was sent to; the
+    reconciler uses it to find payments whose webhook never arrived.
     Returns the created row.
     """
     db = get_client()
@@ -39,8 +42,10 @@ def create_subscription_record(
         "payment_status": "pending",
         "created_at": _now().isoformat(),
     }
-    if razorpay_order_id:
-        row["razorpay_order_id"] = razorpay_order_id
+    if provider:
+        row["payment_provider"] = provider
+    if checkout_id:
+        row["provider_checkout_id"] = checkout_id
     res = db.table("subscriptions").insert(row).execute()
     return res.data[0] if res.data else {}
 
@@ -118,92 +123,50 @@ def get_pending_subscription_by_user(telegram_id: int) -> Optional[dict]:
     return res.data[0] if res.data else None
 
 
-def update_razorpay_link_id(subscription_id: int, payment_link_id: str) -> None:
-    """Attach a Razorpay payment link ID to an existing subscription record."""
+def get_pending_dodo_checkouts(telegram_id: Optional[int] = None,
+                               max_age_hours: int = 48) -> list[dict]:
+    """Pending Dodo checkouts newer than `max_age_hours`, newest first."""
+    from datetime import timedelta
     db = get_client()
-    db.table("subscriptions").update({
-        "razorpay_order_id": payment_link_id,
-    }).eq("id", subscription_id).execute()
+    query = (
+        db.table("subscriptions")
+        .select("id, telegram_id, plan_name, provider_checkout_id, created_at")
+        .eq("payment_status", "pending")
+        .eq("payment_provider", "dodo")
+        .gte("created_at", (_now() - timedelta(hours=max_age_hours)).isoformat())
+    )
+    if telegram_id is not None:
+        query = query.eq("telegram_id", telegram_id)
+    res = query.order("created_at", desc=True).limit(200).execute()
+    return [r for r in (res.data or []) if r.get("provider_checkout_id")]
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Webhook deduplication (processed_webhooks table)
-# ─────────────────────────────────────────────────────────────────────────────
-
-def is_webhook_processed(payment_id: str) -> bool:
-    """
-    Return True if this Razorpay payment_id has already been processed.
-    Used to prevent double-activation on Razorpay retries.
-    """
+def find_dodo_checkout(checkout_id: str) -> Optional[dict]:
+    """Return the subscription row created for a Dodo checkout session, if any."""
     db = get_client()
     res = (
-        db.table("processed_webhooks")
-        .select("id")
-        .eq("payment_id", payment_id)
+        db.table("subscriptions")
+        .select("id, telegram_id, plan_name, payment_status")
+        .eq("provider_checkout_id", checkout_id)
+        .order("id", desc=True)
         .limit(1)
         .execute()
     )
-    return bool(res.data)
+    return res.data[0] if res.data else None
 
 
-def mark_webhook_processed(
-    payment_id: str,
-    telegram_id: int,
-    plan_key: str,
-    amount_inr: float,
-) -> None:
+def activate_dodo_payment(payment_id: str, telegram_id: int, plan_key: str,
+                          amount_minor: int, currency: str, checkout_id: str = "") -> dict:
     """
-    Insert a row into processed_webhooks before activation.
-    Idempotent — if the row already exists (race condition), the DB unique
-    constraint will raise and the caller can treat it as 'already processed'.
+    Activate premium for a verified Dodo payment in one DB transaction.
+    Idempotent on payment_id: the webhook, the "I've Paid" button and the
+    background reconciler can all call it for the same payment safely.
+    Returns {"expires_at": iso, "activated": bool}. Requires migration_dodo_payments.sql.
     """
-    db = get_client()
-    db.table("processed_webhooks").insert({
-        "payment_id": payment_id,
-        "telegram_id": telegram_id,
-        "plan_key": plan_key,
-        "amount_inr": amount_inr,
-        "processed_at": _now().isoformat(),
-    }).execute()
-
-
-def create_webhook_subscription(
-    telegram_id: int,
-    plan_name: str,
-    amount: float,
-    payment_id: str,
-    order_id: str,
-    expires_at: datetime,
-) -> dict:
-    """
-    Insert a fully-confirmed subscription record sourced directly from a webhook.
-    Used when the user has no pending record (e.g. paid without going through /pro).
-    """
-    db = get_client()
-    row = {
-        "telegram_id": telegram_id,
-        "plan_name": plan_name,
-        "amount": amount,
-        "payment_method": "inr",
-        "payment_status": "paid",
-        "razorpay_order_id": order_id,
-        "razorpay_payment_id": payment_id,
-        "created_at": _now().isoformat(),
-        "activated_at": _now().isoformat(),
-        "expires_at": expires_at.isoformat(),
-    }
-    res = db.table("subscriptions").insert(row).execute()
-    return res.data[0] if res.data else {}
-
-
-
-
-def activate_razorpay_payment(payment_id: str, telegram_id: int, plan_key: str,
-                              amount_paise: int, order_id: str = "") -> dict:
-    """Commit billing and deduplication together. Requires migration_reliability.sql."""
-    response = get_client().rpc("activate_razorpay_payment", {
+    response = get_client().rpc("activate_dodo_payment", {
         "p_payment_id": payment_id, "p_telegram_id": telegram_id,
-        "p_plan_key": plan_key, "p_amount_paise": amount_paise, "p_order_id": order_id,
+        "p_plan_key": plan_key, "p_amount_minor": amount_minor,
+        "p_currency": currency, "p_checkout_id": checkout_id or "",
     }).execute()
     if not response.data:
         raise RuntimeError("Payment activation returned no result")
