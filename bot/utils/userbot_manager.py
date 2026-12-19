@@ -39,7 +39,19 @@ _session_dir = os.path.expanduser("~/.tg_bot_sessions")
 _target_cache: dict[int, dict] = {}   # admin_id -> {"data": list, "ts": float}
 _filter_cache: dict[int, dict] = {}   # admin_id -> {"data": list, "ts": float}
 _working_cache: dict[int, dict] = {}  # admin_id -> {"data": bool, "ts": float}
+_source_admins_cache: dict[int, dict] = {}  # source channel_id -> {"data": list, "ts": float}
 _CACHE_TTL = 30  # seconds
+
+
+async def get_cached_source_admins(channel_id: int) -> list[int]:
+    """Admins whose source is `channel_id`, cached so channel posts skip the DB."""
+    cached = _source_admins_cache.get(channel_id)
+    if cached and (time.time() - cached["ts"]) < _CACHE_TTL:
+        return cached["data"]
+    data = await asyncio.to_thread(channels_db.get_admins_by_source_channel, channel_id)
+    _source_admins_cache[channel_id] = {"data": data, "ts": time.time()}
+    return data
+
 
 async def _get_cached_targets(admin_id: int) -> list[dict]:
     """Return target channels from cache, refreshing in a thread if stale."""
@@ -97,6 +109,9 @@ def invalidate_cache(admin_id: int) -> None:
     _target_cache.pop(admin_id, None)
     _filter_cache.pop(admin_id, None)
     _working_cache.pop(admin_id, None)
+    # A source change can move an admin between channels; the map is small, so
+    # rebuild it lazily rather than tracking which channel the admin left.
+    _source_admins_cache.clear()
 
 
 def _adjust_entities_for_replacement(

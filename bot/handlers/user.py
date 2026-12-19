@@ -275,14 +275,16 @@ def register(application) -> None:
 
 
 async def fallback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Route unrecognized private messages to the conversational support agent."""
+    """Command-only bot: point unrecognised private text at the command menu."""
     if not update.message or not update.message.text:
         return
     if update.effective_chat.type != "private":
         return
 
-    from bot.handlers.agent import handle_agent_message
-    await handle_agent_message(update, context)
+    await update.message.reply_text(
+        "I work with commands. Send /help to see them all, or /start for the main menu."
+    )
+
 
 def register_fallback(application) -> None:
     application.add_handler(MessageHandler(filters.TEXT | filters.COMMAND, fallback_handler))

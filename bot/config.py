@@ -38,9 +38,6 @@ DODO_PRODUCT_IDS: dict[str, str] = {
 }
 # Where Dodo sends the buyer after paying, e.g. https://t.me/YourBotUsername
 DODO_RETURN_URL: str = os.getenv("DODO_RETURN_URL", "")
-# ── Groq support agent ────────────────────────────────────────────────────────
-GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
-GROQ_MODEL: str = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 
 
 # ── Webhook Server ──────────────────────────────────────────────────
