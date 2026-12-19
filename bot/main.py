@@ -24,8 +24,9 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from telegram.ext import Application
 
 from bot.config import BOT_TOKEN
-from bot.handlers import admin, forwarding, superadmin, user, payment, help, referral, agent
+from bot.handlers import admin, forwarding, superadmin, user, payment, help, referral
 from bot.utils import userbot_manager
+from bot.utils.update_processor import PerChatUpdateProcessor
 from bot.utils.scheduler import (
     bootstrap_schedules,
     start_expiry_checker,
@@ -146,6 +147,8 @@ def build_application() -> Application:
         .connect_timeout(30.0)
         .read_timeout(30.0)
         .write_timeout(30.0)
+        # Different chats run in parallel; each chat stays strictly in order.
+        .concurrent_updates(PerChatUpdateProcessor(256))
         .post_init(post_init)
         .post_stop(post_stop)
         .build()
@@ -170,7 +173,6 @@ def build_application() -> Application:
     # 4.5. Help handlers
     help.register(app)
     referral.register(app)
-    agent.register(app)
 
     # 4.6. Fallback handler for unregistered commands/messages
     user.register_fallback(app)

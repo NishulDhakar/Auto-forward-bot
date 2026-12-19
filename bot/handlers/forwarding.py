@@ -5,7 +5,6 @@ import asyncio
 import logging
 from telegram import Message, Update, InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
 from telegram.ext import ContextTypes, MessageHandler, filters
-from bot.db.channels import get_admins_by_source_channel
 from bot.utils import userbot_manager
 from bot.utils.delivery import send_with_retry
 from bot.utils.formatting import to_bot_entities
@@ -43,7 +42,7 @@ async def _collect_album(key, context):
 
 async def _dispatch(context, messages):
     source_id = messages[0].chat.id
-    admin_ids = await asyncio.to_thread(get_admins_by_source_channel, source_id)
+    admin_ids = await userbot_manager.get_cached_source_admins(source_id)
     for admin_id in admin_ids:
         # A saved session isn't proof that its listener is actually running.
         if userbot_manager.is_userbot_running(admin_id):

@@ -48,19 +48,6 @@ To forward messages from private channels, the bot securely links to your Telegr
 - Run `/pro` to view subscription plans.
 - Pay via INR (UPI/Card via Dodo Payments) or Crypto (USDT) and confirm payment directly inside the bot.
 
-### Conversational support agent
-Add `GROQ_API_KEY` to `.env` to enable Groq replies. Users can send `/ask` or `/agent`, or simply describe
-the problem; ordinary private text messages are also handled. The agent reads the user's current role
-and subscription state:
-
-- Free users receive short general guidance; paid-only requests get `That feature needs Premium. Use /pro to upgrade.`
-- Active paid users can say “add my channel”, “add a target”, “add a filter”, “show my filters”, “check
-  my status”, “stop forwarding”, or “schedule a message”. The bot opens the matching interactive command.
-- Agent replies are limited to three short lines. If Groq is unavailable, setup phrases still run the matching
-  command; other messages receive a short fallback.
-
-`GROQ_MODEL` is optional and defaults to `llama-3.3-70b-versatile`.
-
 
 ---
 
@@ -94,8 +81,6 @@ DODO_PRODUCT_1_MONTH=pdt_...          # create all 3 with: python scripts/setup_
 DODO_PRODUCT_3_MONTHS=pdt_...
 DODO_PRODUCT_6_MONTHS=pdt_...
 DODO_RETURN_URL=https://t.me/YourBotUsername
-GROQ_API_KEY=your_groq_api_key_here  # Optional; enables conversational support
-GROQ_MODEL=llama-3.3-70b-versatile   # Optional model override
 ```
 
 ### 3. Set up Supabase Database
@@ -148,8 +133,6 @@ python3 -m bot.main
 | `/help` | Interactive step-by-step image tutorials |
 | `/pro` | View premium subscription plans and purchase |
 | `/plan` | View current trial or subscription status |
-| `/ask` or `/agent` | Start a conversational support/setup session |
-| Private text | Ask the agent a question directly |
 
 
 ## Reliability update and verification

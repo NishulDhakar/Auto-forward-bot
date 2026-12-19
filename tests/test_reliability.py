@@ -368,10 +368,12 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AdditionalTests(unittest.IsolatedAsyncioTestCase):
-    async def test_application_builds_with_sequential_conversations(self):
+    async def test_application_builds_with_per_chat_ordering(self):
         from bot.main import build_application, post_stop
+        from bot.utils.update_processor import PerChatUpdateProcessor
         app = build_application()
-        self.assertEqual(app.concurrent_updates, 1)
+        # Chats run in parallel, but each chat's conversation stays sequential.
+        self.assertIsInstance(app.update_processor, PerChatUpdateProcessor)
         self.assertIs(app.post_stop, post_stop)
         self.assertTrue(app.handlers[1])
 
@@ -436,7 +438,7 @@ class AdditionalTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(manager, '_dispatcher', queue), patch.object(forwarding, '_dispatcher', queue), \
              patch.object(manager, '_deliver_messages', new_callable=AsyncMock) as native, \
              patch.object(forwarding, '_forward_for_admin', new_callable=AsyncMock) as bot_send, \
-             patch.object(forwarding, 'get_admins_by_source_channel', return_value=[2]), \
+             patch.object(manager, 'get_cached_source_admins', new_callable=AsyncMock, return_value=[2]), \
              patch.object(manager, 'is_userbot_running', return_value=False):
             await forwarding._dispatch(NS(), [bot_message()])
             await manager._enqueue_messages(None, None, 2, -100123, [msg])
