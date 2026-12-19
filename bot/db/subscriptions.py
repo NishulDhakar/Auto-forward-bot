@@ -161,7 +161,7 @@ def activate_dodo_payment(payment_id: str, telegram_id: int, plan_key: str,
     Activate premium for a verified Dodo payment in one DB transaction.
     Idempotent on payment_id: the webhook, the "I've Paid" button and the
     background reconciler can all call it for the same payment safely.
-    Returns {"expires_at": iso, "activated": bool}. Requires migration_dodo_payments.sql.
+    Returns {"expires_at": iso, "activated": bool}. Requires migrations/006_dodo_payments.sql.
     """
     response = get_client().rpc("activate_dodo_payment", {
         "p_payment_id": payment_id, "p_telegram_id": telegram_id,

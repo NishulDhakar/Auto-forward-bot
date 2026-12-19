@@ -1,5 +1,12 @@
-"""Explicit, read-only database connectivity check; inert during test discovery."""
+"""Read-only Supabase connectivity check.
+
+Usage: python scripts/check_db.py --live
+"""
 import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 def main():

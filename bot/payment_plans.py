@@ -1,4 +1,4 @@
-"""Shared subscription pricing; keep migration_dodo_payments.sql in sync."""
+"""Shared subscription pricing; keep migrations/006_dodo_payments.sql in sync."""
 BRAND_NAME = "AUTOFORWARDBOT"
 
 PLANS = {

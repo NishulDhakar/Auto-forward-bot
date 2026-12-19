@@ -1,6 +1,6 @@
 -- ============================================================
 -- Migration: Dodo Payments (replaces Razorpay)
--- Run in the Supabase SQL Editor AFTER migration_reliability.sql.
+-- Run in the Supabase SQL Editor AFTER 005_reliability.sql.
 -- Safe to run more than once.
 -- ============================================================
 BEGIN;
