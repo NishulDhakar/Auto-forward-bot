@@ -1,5 +1,5 @@
--- Apply AFTER supabase_schema.sql, migration_payment_system.sql,
--- migration_webhook_support.sql and migration_work_stop.sql.
+-- Apply AFTER 001_schema.sql, 002_payment_system.sql,
+-- 003_webhook_support.sql and 004_work_stop.sql.
 -- Use a server-side Supabase service_role key for the bot.
 BEGIN;
 ALTER TABLE public.users ADD COLUMN IF NOT EXISTS session_string TEXT;

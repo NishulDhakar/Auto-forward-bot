@@ -8,8 +8,10 @@ venv/
 env/
 ENV/
 
-# Environment Variables
+# Environment Variables (keep only the example)
 .env
+.env.*
+!.env.example
 
 # Application specific
 .bot.pid
@@ -37,3 +39,13 @@ ehthumbs.db
 Thumbs.db
 .venv/
 .pytest_cache/
+
+# Logs, coverage and build output
+*.log
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+.ruff_cache/
+.mypy_cache/

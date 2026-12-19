@@ -8,7 +8,7 @@ https://<your-public-domain>/webhooks/dodo and subscribe to `payment.succeeded`.
 
 Security: the signature is verified with DODO_PAYMENTS_WEBHOOK_KEY, and the
 payment is then re-fetched from Dodo's API before anyone is activated.
-Activation is idempotent on payment_id (see migration_dodo_payments.sql).
+Activation is idempotent on payment_id (see migrations/006_dodo_payments.sql).
 """
 
 from __future__ import annotations

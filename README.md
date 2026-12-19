@@ -1,6 +1,6 @@
 # Auto Forward Bot Pro
 
-A Telegram bot that acts as your personal automated forwarding assistant. Built with **python-telegram-bot v20+**, **Telethon** (Userbot), and **Supabase**, this bot offers role-based access control, real-time message forwarding from both public and private channels, advanced dynamic text filters, message scheduling, and an integrated premium subscription system.
+A Telegram bot that acts as your personal automated forwarding assistant. Built with **python-telegram-bot v22**, **Telethon** (Userbot), and **Supabase**, this bot offers role-based access control, real-time message forwarding from both public and private channels, advanced dynamic text filters, message scheduling, and an integrated premium subscription system.
 
 ---
 
@@ -85,15 +85,9 @@ DODO_RETURN_URL=https://t.me/YourBotUsername
 
 ### 3. Set up Supabase Database
 1. Open your [Supabase project](https://supabase.com) → SQL Editor
-2. Run these scripts **in order** in the SQL Editor:
-   - `supabase_schema.sql`
-   - `migration_payment_system.sql`
-   - `migration_webhook_support.sql`
-   - `migration_work_stop.sql`
-   - `migration_reliability.sql`
-   - `migration_dodo_payments.sql`
-3. Configure a server-side **service_role** key. The reliability migration restricts public database access and installs the atomic payment activation function. An anon key will no longer work.
-4. For an existing installation, apply only missing migrations. Old Razorpay payment markers stay in `processed_webhooks` and are not touched. See [the deployment notes](docs/AUDIT_AND_ROADMAP.md).
+2. Run the files in `migrations/` **in number order** (`001_schema.sql` first, `006_dodo_payments.sql` last).
+3. Use the server-side **service_role** key. `005_reliability.sql` restricts public access and installs the atomic payment activation function, so an anon key will not work.
+4. For an existing installation, run only the migrations you haven't applied yet.
 
 ### 4. Run the Bot
 ```bash
@@ -135,31 +129,27 @@ python3 -m bot.main
 | `/plan` | View current trial or subscription status |
 
 
-## Reliability update and verification
+## 📁 Project Structure
 
-Read the [audit, research and improvement roadmap](docs/AUDIT_AND_ROADMAP.md) for findings, implementation details and remaining limits.
-
-- Bounded per-account delivery queues, duplicate suppression and album-aware recovery polling.
-- Threaded database operations keep forwarding responsive while commands use Supabase.
-- Shared filtering preserves emoji offsets, updates hidden links and blocks matching posts consistently.
-- Only explicit Telegram rate-limit rejections are retried automatically. Ambiguous timeouts are recorded for review.
-- Payment signatures fail closed; button verification and webhooks share an atomic payment-ID transaction.
-- Admin actions run in private chats; filter and schedule deletion check ownership.
-- `/mystatus` reports the listener connection, queue depth and recent delivery failures. `/work` also attempts to start a saved session.
-
-Run the offline checks without contacting Telegram or Supabase:
-
-```bash
-.venv/bin/python -m unittest discover -s tests -v
-.venv/bin/python scripts/benchmark_delivery.py
-.venv/bin/python -m compileall -q bot
+```
+bot/
+  main.py            Entry point: builds the app, starts polling, webhook and schedulers
+  config.py          Environment settings
+  handlers/          Telegram commands and buttons (user, admin, superadmin, payment, help, referral)
+  db/                Supabase queries, one module per table
+  utils/             Forwarding engine, Telethon userbots, filters, scheduler, Dodo Payments
+  webhook/           Dodo Payments webhook server (/webhooks/dodo)
+migrations/          SQL to run in Supabase, in number order
+scripts/             setup_dodo.py (create plan products), check_db.py, benchmark_delivery.py
+tests/               Offline tests (Telegram and Supabase are mocked)
+images/              Screenshots used in this README and the /help menu
 ```
 
-The forwarding queue and poll cursor are currently in memory. A process crash or outage can still lose pending userbot deliveries; persistent delivery tracking is the next priority. End-to-end delivery and the database migration require validation in a staging environment before deployment.
+## ✅ Tests
 
+```bash
+pip install pytest
+python -m pytest tests
+```
 
-### Dodo Payments webhook
-In the Dodo dashboard add a webhook pointing to `https://<your-public-domain>/webhooks/dodo`
-(the bot listens on `WEBHOOK_PORT`, default 8080) and subscribe to **payment.succeeded**.
-Even if the webhook is misconfigured, a background job re-checks pending checkouts every 2 minutes,
-so paid users are still activated automatically.
+The tests run fully offline. To check the live database connection, run `python scripts/check_db.py --live`.

@@ -1,6 +1,6 @@
 -- ============================================================
 -- Migration: Razorpay Webhook Support
--- Run this in your Supabase SQL Editor AFTER migration_payment_system.sql
+-- Run this in your Supabase SQL Editor AFTER 002_payment_system.sql
 -- ============================================================
 
 -- ─────────────────────────────────────────────────────────────
