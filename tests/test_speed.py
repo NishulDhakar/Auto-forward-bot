@@ -70,3 +70,65 @@ class SourceAdminCacheTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class UserbotStartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sessions_start_concurrently_and_once(self):
+        running = peak = 0
+        started = []
+
+        async def fake_start(admin_id, bot):
+            nonlocal running, peak
+            running += 1
+            peak = max(peak, running)
+            await asyncio.sleep(0.05)
+            started.append(admin_id)
+            running -= 1
+
+        async def admins():
+            return [1, 2, 3, 4, 5, 6, 7, 8]
+
+        with patch.object(manager, '_saved_session_admins', admins), \
+             patch.object(manager, 'start_userbot', fake_start):
+            start = time.perf_counter()
+            await manager.start_all_userbots(None, concurrency=4)
+            elapsed = time.perf_counter() - start
+        self.assertEqual(sorted(started), list(range(1, 9)))
+        self.assertEqual(peak, 4)
+        self.assertLess(elapsed, 0.3)  # sequential would take 0.4
+
+    async def test_one_failed_start_does_not_stop_the_rest(self):
+        started = []
+
+        async def fake_start(admin_id, bot):
+            if admin_id == 2:
+                raise RuntimeError('dead session')
+            started.append(admin_id)
+
+        async def admins():
+            return [1, 2, 3]
+
+        with patch.object(manager, '_saved_session_admins', admins), \
+             patch.object(manager, 'start_userbot', fake_start):
+            await manager.start_all_userbots(None)
+        self.assertEqual(sorted(started), [1, 3])
+
+    async def test_simultaneous_starts_of_one_admin_run_once(self):
+        calls = []
+
+        async def slow_start(admin_id, bot):
+            calls.append(admin_id)
+            await asyncio.sleep(0.05)
+            manager._clients[admin_id] = object()
+            return manager._clients[admin_id]
+
+        manager._clients.pop(9, None)
+        manager._start_locks.pop(9, None)
+        try:
+            with patch.object(manager, '_start_userbot_locked', slow_start):
+                a, b = await asyncio.gather(manager.start_userbot(9, None), manager.start_userbot(9, None))
+            self.assertEqual(calls, [9])
+            self.assertIs(a, b)
+        finally:
+            manager._clients.pop(9, None)
+            manager._start_locks.pop(9, None)
