@@ -12,11 +12,13 @@ Startup sequence:
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import logging
 import os
 import fcntl
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 # Ensure the parent directory is in sys.path to allow absolute imports
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -91,6 +93,12 @@ async def post_init(application: Application) -> None:
     """
     bot = application.bot
 
+    # Telegram and Supabase calls run in worker threads. The default pool is only
+    # a handful of threads on small servers; updates now run in parallel, so give
+    # them room instead of queueing behind each other.
+    asyncio.get_running_loop().set_default_executor(
+        ThreadPoolExecutor(max_workers=64, thread_name_prefix="db"))
+
     # Start APScheduler (uses the running asyncio event loop)
     start_scheduler()
 
@@ -100,15 +108,17 @@ async def post_init(application: Application) -> None:
     # Register hourly subscription expiry checker
     start_expiry_checker(bot)
 
-    # Start all active background Telethon sessions
-    await userbot_manager.start_all_userbots(bot)
-
     # Start Dodo Payments webhook HTTP server (same event loop as the bot)
     await start_webhook_server(bot)
 
     # Re-check pending checkouts every 2 minutes so no paid user is left waiting
     from bot.utils.dodo import start_reconciler
     start_reconciler(bot)
+
+    # Start saved Telethon sessions in the background. Polling and the payment
+    # webhook are already available, so a big userbot list can't delay them.
+    application.bot_data["userbot_startup"] = asyncio.create_task(
+        userbot_manager.start_all_userbots(bot), name="userbot-startup")
 
     # Log bot info
     me = await bot.get_me()
@@ -120,6 +130,10 @@ async def post_stop(application: Application) -> None:
     """Called during application shutdown. Gracefully stop all background services."""
     from bot.utils.scheduler import stop_scheduler
     stop_scheduler()
+    startup = application.bot_data.pop("userbot_startup", None)
+    if startup is not None and not startup.done():
+        startup.cancel()
+        await asyncio.gather(startup, return_exceptions=True)
     logger.info("Stopping all background userbot sessions...")
     await userbot_manager.stop_all_userbots()
     await forwarding.stop_forwarding()

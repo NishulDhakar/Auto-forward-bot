@@ -396,10 +396,21 @@ async def _get_target_entity(client: TelegramClient, admin_id: int, target_id: i
 # Userbot lifecycle
 # ─────────────────────────────────────────────────────────────────────────────
 
+_start_locks: dict[int, asyncio.Lock] = {}
+
+
 async def start_userbot(admin_id: int, bot) -> TelegramClient | None:
+    """Start one admin's listener; concurrent callers share a single start."""
     if admin_id in _clients:
         return _clients[admin_id]
+    lock = _start_locks.setdefault(admin_id, asyncio.Lock())
+    async with lock:
+        if admin_id in _clients:
+            return _clients[admin_id]
+        return await _start_userbot_locked(admin_id, bot)
 
+
+async def _start_userbot_locked(admin_id: int, bot) -> TelegramClient | None:
     if not await is_admin_working(admin_id):
         return None
     session_string = await asyncio.to_thread(load_session_string, admin_id)
@@ -463,13 +474,17 @@ async def start_userbot(admin_id: int, bot) -> TelegramClient | None:
             _filter_cache[admin_id] = {"data": rules, "ts": time.time()}
 
             # Pre-resolve target entities so send_message doesn't need to resolve each time
-            for t in targets:
-                tid = t["channel_id"]
-                ok = await _resolve_target(client, admin_id, tid)
+            resolve_slots = asyncio.Semaphore(4)
+
+            async def resolve(tid: int) -> None:
+                async with resolve_slots:
+                    ok = await _resolve_target(client, admin_id, tid)
                 if ok:
                     logger.info("  ✓ Pre-resolved target %s for admin %s", tid, admin_id)
                 else:
                     logger.warning("  ✗ Cannot pre-resolve target %s for admin %s (will use Bot API fallback)", tid, admin_id)
+
+            await asyncio.gather(*(resolve(t["channel_id"]) for t in targets))
 
             # Establish a baseline once; the poller recovers subsequent gaps.
             latest = await client.get_messages(source_id, limit=1)
@@ -544,7 +559,8 @@ async def _connection_monitor(client: TelegramClient, admin_id: int, bot) -> Non
 
 _dispatcher = OrderedDispatcher()
 _poll_cursors: dict[int, int] = {}
-_target_slots = asyncio.Semaphore(8)
+# Each account already fans out 8 targets at a time; this only caps the whole process.
+_target_slots = asyncio.Semaphore(32)
 
 
 async def _channel_poller(client: TelegramClient, bot, admin_id: int, source_channel_id: int) -> None:
@@ -781,27 +797,44 @@ async def stop_userbot(admin_id: int) -> None:
             logger.error("Error stopping userbot for admin %s: %s", admin_id, exc)
 
 
-async def start_all_userbots(bot) -> None:
+async def _saved_session_admins() -> list[int]:
+    """Every admin id with a saved session, from the database and from session files."""
+    admin_ids: list[int] = []
     try:
         from bot.db.supabase_client import get_client
         db = get_client()
         res = await asyncio.to_thread(lambda: db.table("users").select("user_id, session_string").not_.is_("session_string", "null").execute())
         data = getattr(res, "data", [])
         if isinstance(data, list):
-            for row in data:
-                if isinstance(row, dict) and row.get("session_string"):
-                    await start_userbot(row["user_id"], bot)
+            admin_ids.extend(row["user_id"] for row in data
+                             if isinstance(row, dict) and row.get("session_string"))
     except Exception:
         logger.exception("Could not load userbot sessions from database")
 
     for fname in os.listdir(_session_dir) if os.path.isdir(_session_dir) else []:
         if fname.endswith(".session_str"):
             try:
-                admin_id = int(fname.replace("admin_", "").replace(".session_str", ""))
-                if admin_id not in _clients:
-                    await start_userbot(admin_id, bot)
+                admin_ids.append(int(fname.replace("admin_", "").replace(".session_str", "")))
             except ValueError:
                 continue
+    return list(dict.fromkeys(admin_ids))
+
+
+async def start_all_userbots(bot, concurrency: int = 5) -> None:
+    """Start every saved session a few at a time instead of one after another."""
+    admin_ids = await _saved_session_admins()
+    slots = asyncio.Semaphore(concurrency)
+
+    async def start(admin_id: int) -> None:
+        async with slots:
+            try:
+                await start_userbot(admin_id, bot)
+            except Exception:
+                logger.exception("Could not start userbot for admin %s", admin_id)
+
+    await asyncio.gather(*(start(a) for a in admin_ids))
+    logger.info("Userbot startup finished: %d running of %d saved sessions.",
+                len(_clients), len(admin_ids))
 
 
 async def stop_all_userbots() -> None:
